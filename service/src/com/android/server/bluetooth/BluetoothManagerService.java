@@ -42,6 +42,11 @@ import static com.android.bluetooth.util.Text.elapsedString;
 
 import static java.util.Objects.requireNonNull;
 
+import java.util.concurrent.Executor;
+import android.os.WorkSource;
+import android.database.ContentObserver;
+import android.app.AlarmManager.OnAlarmListener;
+import android.app.AlarmManager;
 import android.annotation.NonNull;
 import android.app.BroadcastOptions;
 import android.bluetooth.IAdapter;
@@ -154,6 +159,11 @@ public class BluetoothManagerService {
     private final TimeProvider mTimeProvider;
 
     private final BluetoothAdapterState mState = new BluetoothAdapterState();
+
+    // Settings.Global.BLUETOOTH_OFF_TIMEOUT
+    private static final String BLUETOOTH_OFF_TIMEOUT = "bluetooth_off_timeout";
+    private boolean mIsMediaProfileConnected = false;
+    private final Executor mTimeoutExecutor = this::post;
     private final List<Long> mCrashTimestamps = new ArrayList<>();
     private final RemoteCallbackList<IBluetoothManagerCallback> mCallbacks =
             new RemoteCallbackList<>();
@@ -190,6 +200,7 @@ public class BluetoothManagerService {
     private int mRetryCounter = 0;
     private boolean mIsBootCompleted = false;
 
+
     // The code in mBluetoothCallback is running on Binder thread.
     // It must be posted on the local looper to prevent concurrent access.
     private final IBluetoothCallback mBluetoothCallback =
@@ -219,7 +230,12 @@ public class BluetoothManagerService {
                 @Override
                 public void onMediaProfileConnectionChange(boolean connected) {
                     Log.d(TAG, "IBluetoothCallback.onMediaProfileConnectionChange: " + connected);
-                    post(() -> mAirplaneModeController.setIsMediaProfileConnected(connected));
+                    mIsMediaProfileConnected = connected;
+                    post(
+                            () -> {
+                                mAirplaneModeController.setIsMediaProfileConnected(connected);
+                                setBluetoothTimeout();
+                            });
                 }
 
                 @Override
@@ -541,6 +557,8 @@ public class BluetoothManagerService {
                                 sendMessage(MESSAGE_RESTORE_USER_SETTING_ON);
                             }
                         }
+                    } else if (ACTION_STATE_CHANGED.equals(action)) {
+                        setBluetoothTimeout();
                     } else if (action.equals(Intent.ACTION_SHUTDOWN)) {
                         Log.i(TAG, "Device is shutting down.");
                         mShutdownInProgress = true;
@@ -562,6 +580,14 @@ public class BluetoothManagerService {
             BluetoothComponent bluetoothComponent,
             TimeProvider timeProvider) {
         mContext = requireNonNull(context);
+        mContext.getContentResolver().registerContentObserver(
+                Settings.Global.getUriFor(BLUETOOTH_OFF_TIMEOUT), false,
+                new ContentObserver(null) {
+                    @Override
+                    public void onChange(boolean selfChange) {
+                        post(() -> setBluetoothTimeout());
+                    }
+                });
         mContentResolver = requireNonNull(mContext.getContentResolver());
         mLooper = requireNonNull(looper);
         mHciInstanceName = requireNonNull(hciInstanceName);
@@ -576,6 +602,7 @@ public class BluetoothManagerService {
         BleScanSettingListener.initialize(mLooper, mContentResolver, this::onBleScanDisabled);
 
         IntentFilter filter = new IntentFilter();
+        filter.addAction(ACTION_STATE_CHANGED);
         filter.addAction(Intent.ACTION_SETTING_RESTORED);
         filter.addAction(Intent.ACTION_SHUTDOWN);
         filter.setPriority(IntentFilter.SYSTEM_HIGH_PRIORITY);
@@ -594,6 +621,7 @@ public class BluetoothManagerService {
         int persistedState = getBluetoothPersistedState();
 
         mEnableExternal = persistedState != BLUETOOTH_OFF;
+
 
         mConfigAllowAutoOn =
                 SystemProperties.getBoolean("bluetooth.server.automatic_turn_on", false);
@@ -1284,6 +1312,7 @@ public class BluetoothManagerService {
                             mRetryCounter = 0;
                         }
                     }
+                    setBluetoothTimeout();
                 }
                 case MESSAGE_BLUETOOTH_SERVICE_DISCONNECTED -> {
                     Log.e(TAG, "MESSAGE_BLUETOOTH_SERVICE_DISCONNECTED");
@@ -1618,7 +1647,30 @@ public class BluetoothManagerService {
         };
     }
 
+    private void setBluetoothTimeout() {
+        long bluetoothTimeoutMillis = Settings.Global.getLong(mContext.getContentResolver(),
+                BLUETOOTH_OFF_TIMEOUT, 0);
+        AlarmManager alarmManager = mContext.getSystemService(AlarmManager.class);
+        if (alarmManager == null) return;
+        alarmManager.cancel(mBluetoothTimeoutListener);
+        if (bluetoothTimeoutMillis != 0) {
+            final long timeout = SystemClock.elapsedRealtime() + bluetoothTimeoutMillis;
+            alarmManager.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, timeout,
+                    TAG, mTimeoutExecutor, new WorkSource(), mBluetoothTimeoutListener);
+        }
+    }
+
+    private final OnAlarmListener mBluetoothTimeoutListener = new OnAlarmListener() {
+        @Override
+        public void onAlarm() {
+            if (getState() != android.bluetooth.BluetoothAdapter.STATE_ON) return;
+            if (mIsMediaProfileConnected) return;
+            disable(TAG, true);
+        }
+    };
+
     private void bluetoothStateChangeHandler(int prevState, int newState) {
+        setBluetoothTimeout();
         String header =
                 "bluetoothStateChangeHandler("
                         + State.$.toString(prevState)
@@ -1654,6 +1706,7 @@ public class BluetoothManagerService {
 
         if (prevState == State.ON) {
             autoOnSetupTimer();
+            mIsMediaProfileConnected = false;
             mAirplaneModeController.setIsMediaProfileConnected(false);
             mAirplaneModeController.setWatchConnectionState(false);
         }
