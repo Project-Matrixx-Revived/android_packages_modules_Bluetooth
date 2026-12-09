@@ -1663,7 +1663,7 @@ public class BluetoothManagerService {
     private final OnAlarmListener mBluetoothTimeoutListener = new OnAlarmListener() {
         @Override
         public void onAlarm() {
-            if (getState() != android.bluetooth.BluetoothAdapter.STATE_ON) return;
+            if (getState() != 12 /* BluetoothAdapter.STATE_ON */) return;
             if (mIsMediaProfileConnected) return;
             disable(TAG, true);
         }
